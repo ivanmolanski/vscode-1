@@ -141,6 +141,28 @@ railway ssh --service code-server \
 A healthy tunnel returns the AirVPN public IP (e.g. `213.152.162.5`), not
 Railway's egress IP.
 
+## HyperAI LLM Integration (Headroom on Main RTX 5090 Box)
+
+The container includes an **SSH tunnel to the HyperAI main box** (RTX 5090) for LLM access:
+
+- **External route** (VS Code `chatLanguageModels.json`): `http://140.238.139.20:18080/v1/chat/completions` → VPS reverse tunnel → main box headroom `:8080` → reasoning_proxy `:8081` → llama-server `:8082`
+- **Internal route** (BYOK via SSH tunnel): `127.0.0.1:18080` → SSH tunnel → main box `127.0.0.1:8080` (headroom) → same chain
+
+Headroom runs on the **main RTX 5090 box** (migrated from the retired CPU sidecar box), exposed via the VPS reverse tunnel at `:18080`. The local SSH tunnel forwards to the main box's headroom proxy at `:8080`.
+
+### Variables
+
+| Variable | Purpose |
+|---|---|
+| `HYPERAI_SSH_HOST` | SSH host for the main box (default: `ssh.hyper.ai`) |
+| `HYPERAI_SSH_USER` | SSH user (default: `root`) |
+| `HYPERAI_SSH_KEY` | Private key for the tunnel (default: `/config/.ssh/salad_builder`) |
+| `HYPERAI_SSH_PORT` | SSH port (set via env or `/config/.hyperai-ssh-port` cache) |
+| `HYPERAI_LOCAL_PORT` | Local port for the tunnel (default: `18080`) |
+| `HYPERAI_TUNNEL` | Set to `0` to disable the tunnel (default: `1`) |
+
+The SSH port is re-randomized on every HyperAI container recreate. Resolution order: `HYPERAI_SSH_PORT` env → `/config/.hyperai-ssh-port` cache. **No port scanning** — it looks like an attack and gets throttled.
+
 ## After deploy
 
 1. Open the generated `*.up.railway.app` URL, sign in with `PASSWORD`.

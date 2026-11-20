@@ -289,6 +289,10 @@ fi
 # fails with ECONNREFUSED 127.0.0.1:18080 even though the same model answers
 # fine on http://140.238.139.20:18080 (the VPS reverse tunnel).
 #
+# Headroom now runs on the MAIN RTX 5090 box (migrated from the retired CPU
+# sidecar box), exposed via the VPS reverse tunnel at :18080. The local SSH
+# tunnel forwards to the main box's headroom proxy at :8080.
+#
 # The SSH port is re-randomised whenever the HyperAI container is recreated, so
 # resolution is HYPERAI_SSH_PORT env -> /config/.hyperai-ssh-port cache, and
 # there is deliberately NO port scan (that reads as an attack to HyperAI's edge
@@ -328,7 +332,7 @@ if [ "${HYPERAI_TUNNEL:-1}" = "1" ] && [ -f "$HYPERAI_SSH_KEY" ]; then
 			-o ConnectTimeout=10 \
 			-p "$hyperai_port" \
 			-i "$HYPERAI_SSH_KEY" \
-			-L "${HYPERAI_LOCAL_PORT}:127.0.0.1:8787" \
+			-L "${HYPERAI_LOCAL_PORT}:127.0.0.1:8080" \
 			-N "${HYPERAI_SSH_USER}@${HYPERAI_SSH_HOST}" \
 			2>>/var/log/hyperai-tunnel.log &
 
@@ -343,7 +347,7 @@ if [ "${HYPERAI_TUNNEL:-1}" = "1" ] && [ -f "$HYPERAI_SSH_KEY" ]; then
 			sleep 1
 		done
 		if [ "$hyperai_ok" = true ]; then
-			echo "HyperAI tunnel UP via ${HYPERAI_SSH_HOST}:${hyperai_port} -> 127.0.0.1:${HYPERAI_LOCAL_PORT}"
+			echo "HyperAI tunnel UP via ${HYPERAI_SSH_HOST}:${hyperai_port} -> 127.0.0.1:${HYPERAI_LOCAL_PORT} (main box headroom :8080)"
 		else
 			echo "HyperAI tunnel FAILED on port ${hyperai_port} (see /var/log/hyperai-tunnel.log); BYOK 'internal' will fail until the port is refreshed" >&2
 		fi
