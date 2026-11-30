@@ -7,12 +7,13 @@
 // up: they are orphaned when their client goes away, or left dormant while
 // attached. Every PID_GOVERNOR_INTERVAL seconds this reads /proc and reaps
 // only processes whose command line matches the MCP allowlist below.
-// Editor, daemon (headroom, autossh, privoxy, socat) and shell processes are
-// never matched, whatever their parent.
+// Editor and daemon (headroom, autossh, privoxy, socat) processes are never
+// matched, and neither are `-c` shell wrappers, whatever their parent.
 //
 // Rules, each run once per tick:
-//  1. Orphans: an MCP root whose parent is PID 1 for MCP_ORPHAN_GRACE seconds
-//     is reaped. Nothing is attached to it any more.
+//  1. Orphans: an MCP root whose ancestry reaches PID 1 through only shell
+//     wrappers for MCP_ORPHAN_GRACE seconds is reaped. Nothing is attached to it
+//     any more.
 //  2. Duplicates: more than MAX_PER_SERVER live roots of one server class are
 //     reaped, least recently active first, once idle for PID_EVICT_IDLE seconds.
 //  3. Pressure: at PID_HIGH_PCT of the limit, attached MCP roots idle for
@@ -67,79 +68,43 @@ function classify(cmd) {
   return null;
 }
 
-// Shells whose command line can carry an MCP package name (e.g. in a `-c`
-// payload or a script path) without the process actually being an MCP server.
-const SHELLS = new Set(['bash', 'sh', 'dash', 'zsh', 'ash', 'ksh', 'mksh', 'yash', 'posh', 'sash']);
-
-// Split a raw `/proc/<pid>/cmdline` (NUL-separated, trailing NUL) into argv.
-// Empty argv elements (consecutive NULs) are preserved; only the final empty
-// element produced by the terminating NUL is dropped. Falls back to whitespace
-// splitting for non-/proc sources that contain no NULs.
-function parseArgs(raw) {
-  const s = String(raw);
-  if (s === '') return [];
-  if (s.indexOf('\0') !== -1) {
-    const parts = s.split('\0');
-    if (parts[parts.length - 1] === '') parts.pop();
-    return parts;
-  }
-  const t = s.trim();
-  return t === '' ? [] : t.split(/\s+/);
+// Splits a cmdline into argv. /proc/<pid>/cmdline is NUL-terminated: empty
+// elements are real arguments, only the final terminator is dropped. Strings
+// without NULs (already joined) fall back to whitespace splitting.
+function toArgv(cmd) {
+  if (Array.isArray(cmd)) return cmd;
+  const s = String(cmd);
+  if (s.indexOf('\0') === -1) return s.trim().split(/\s+/).filter(Boolean);
+  const argv = s.split('\0');
+  if (argv[argv.length - 1] === '') argv.pop();
+  return argv;
 }
 
-// Basename of an argv0 token, with any leading `-` stripped (login shells use
-// e.g. `-bash`) so `/usr/bin/bash`, `bash`, and `-bash` all resolve to `bash`.
-function shellBase(tok) {
-  if (!tok) return '';
-  const i = tok.lastIndexOf('/');
-  return (i === -1 ? tok : tok.slice(i + 1)).replace(/^-+/, '');
-}
-
-// True when the shell was invoked in command-string mode: a `-c` flag appears
-// among the option arguments, whether standalone (`-c`), combined (`-ec`,
-// `-lc`), or after an arg-taking option (`-o pipefail -c`, `-O opt -c`). Stops
-// at the first non-option token (the command name) or at `--`.
-function hasCommandFlag(argv, start) {
-  for (let j = start; j < argv.length; j++) {
-    const t = argv[j];
-    if (t === '--') return false;
-    if (t.length < 2 || t[0] !== '-') return false;
-    if (t[1] === '-') {
-      // Long option; only `--rcfile` takes a separate argument we must skip.
-      const name = t.slice(2).split('=')[0];
-      if (name === 'rcfile' && !t.includes('=')) j++;
-      continue;
+// A shell wrapper (bash -c "...") can carry an MCP package name in its
+// arguments without being an MCP server. Root selection looks through these
+// wrappers to find a same-class launcher without classifying the shell itself.
+// Only `-c` invocations count; `bash script.sh` and interactive shells do not.
+// Accepts an argv array or a command string.
+function isShellCmd(cmd) {
+  const argv = toArgv(cmd);
+  // Login shells prefix argv0 with `-` (e.g. `-bash`).
+  if (!/(^|\/)-?(bash|sh|dash|zsh|ash)$/.test(argv[0] || '')) return false;
+  // Scan leading options up to `--` or the first operand. Any short-option
+  // group containing `c` (-c, -lc, -uc, -euxc) makes it a wrapper; long
+  // options (--norc) and other flags may precede it, and `-o`/`-O` take a value.
+  for (let i = 1; i < argv.length; i++) {
+    const arg = argv[i];
+    if (arg === '--' || !/^[-+]/.test(arg)) return false;
+    if (arg.startsWith('--')) continue;
+    for (const ch of arg.slice(1)) {
+      if (ch === 'c' && arg[0] === '-') return true;
+      if (ch === 'o' || ch === 'O') {
+        i++;
+        break;
+      }
     }
-    if (t.slice(1).includes('c')) return true; // -c, or combined e.g. -ec/-lc
-    if (t === '-o' || t === '-O') j++; // option-name value is the next token
   }
   return false;
-}
-
-// A shell wrapper is a shell invoked in command-string mode (`bash -c "..."`,
-// `sh -lc ...`, `env VAR=x bash -c ...`). Such a process can carry an MCP
-// package name in its arguments without being an MCP server, so it is excluded
-// from classification. Its MCP child is still a root, because the child's
-// nearest non-shell ancestor is not in the same class, so skipping the wrapper
-// loses nothing. Shell invocations without a `-c`-style flag (e.g.
-// `bash script.sh`, interactive shells) are NOT wrappers and stay classifiable.
-function isShellWrapper(raw) {
-  const argv = parseArgs(raw);
-  if (argv.length < 2) return false;
-  let si = -1;
-  if (SHELLS.has(shellBase(argv[0]))) {
-    si = 0;
-  } else if (shellBase(argv[0]) === 'env') {
-    for (let i = 1; i < argv.length; i++) {
-      const b = shellBase(argv[i]);
-      if (SHELLS.has(b)) { si = i; break; }
-      if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(argv[i])) continue; // VAR=val
-      if (argv[i].startsWith('-')) continue; // env's own flags (e.g. -i, -S)
-      break;
-    }
-  }
-  if (si < 0) return false;
-  return hasCommandFlag(argv, si + 1);
 }
 
 function readText(p) {
@@ -194,15 +159,10 @@ function readProcs() {
       // exited while scanning
     }
     const rawCmd = state === 'Z' ? '' : (readText(`/proc/${pid}/cmdline`) || '');
-    const cmd = state === 'Z' ? '' : rawCmd.replace(/\0/g, ' ').trim();
-    // Classify first; only run the (more expensive) shell-wrapper check on the
-    // processes that would otherwise match an MCP class, so the common case does
-    // not pay for it.
-    let cls = null;
-    if (state !== 'Z') {
-      const c = classify(cmd);
-      if (c !== null && !isShellWrapper(rawCmd)) cls = c;
-    }
+    const argv = state === 'Z' ? [] : toArgv(rawCmd);
+    const cmd = argv.join(' ').trim();
+    const shell = state !== 'Z' && isShellCmd(argv);
+    const cls = state === 'Z' || shell ? null : classify(cmd);
     procs.set(pid, {
       pid,
       state,
@@ -213,11 +173,35 @@ function readProcs() {
       cmdline: rawCmd,
       cmd,
       cls,
+      shell,
       active: 0,
       orphanSince: null,
     });
   }
   return procs;
+}
+
+// Returns the first ancestor pid outside shell wrappers, or undefined if an
+// ancestor is missing or the chain cycles.
+function walkUpThroughShellWrappers(snap, p) {
+  let parentPid = p.ppid;
+  const visited = new Set([p.pid]);
+  while (parentPid !== 1) {
+    const parent = snap.procs.get(parentPid);
+    if (!parent || visited.has(parent.pid)) {
+      return undefined;
+    }
+    if (parent.cls || !(parent.shell ?? isShellCmd(parent.cmd))) {
+      return parent.pid;
+    }
+    visited.add(parent.pid);
+    parentPid = parent.ppid;
+  }
+  return 1;
+}
+
+function isOrphanedThroughShellWrappers(snap, p) {
+  return !!p.cls && walkUpThroughShellWrappers(snap, p) === 1;
 }
 
 // Last-seen state per process, keyed by pid and starttime so a reused PID is a
@@ -232,7 +216,9 @@ function track(snap, now) {
     let active = prev ? prev.active : now;
     if (prev && prev.ticks !== p.ticks) active = now;
     let orphanSince = null;
-    if (p.cls && p.ppid === 1) orphanSince = prev && prev.orphanSince !== null ? prev.orphanSince : now;
+    if (p.cls && isOrphanedThroughShellWrappers(snap, p)) {
+      orphanSince = prev && prev.orphanSince !== null ? prev.orphanSince : now;
+    }
     next.set(key, { ticks: p.ticks, active, orphanSince });
     p.active = active;
     p.orphanSince = orphanSince;
@@ -287,20 +273,15 @@ function protectedSet(snap) {
   return set;
 }
 
-// Roots: MCP processes whose nearest non-shell ancestor is not in the same
-// class. Each root stands for one server instance, and its subtree is the
-// instance. Same-class ancestors reachable through shell wrappers (e.g. a
-// classified launcher that spawns its server via `sh -c`) are collapsed, so a
-// single instance is not counted twice.
+// Roots: MCP processes whose parent, looking through unclassified shell wrappers,
+// is not in the same class. Each root's subtree stands for one server instance.
 function roots(snap) {
   const out = [];
   for (const p of snap.procs.values()) {
     if (!p.cls) continue;
-    let cur = snap.procs.get(p.ppid);
-    while (cur && cur.cls === null && isShellWrapper(cur.cmdline)) {
-      cur = snap.procs.get(cur.ppid); // transparent shell wrapper; keep looking
-    }
-    if (cur && cur.cls === p.cls) continue;
+    const parentPid = walkUpThroughShellWrappers(snap, p);
+    const parent = parentPid === undefined ? undefined : snap.procs.get(parentPid);
+    if (parent && parent.cls === p.cls) continue;
     out.push(p);
   }
   return out;
@@ -448,6 +429,7 @@ async function tick() {
     stuck = false;
     return;
   }
+  snap = scan();
 
   // A usable limit is visible again; allow the "pressure rule off" log to re-emit on future transitions.
   noLimitLogged = false;
@@ -486,11 +468,11 @@ async function main() {
   const limit = readLimit();
   log(
     `start interval=${CFG.intervalMs / 1000}s high=${CFG.highPct}% target=${CFG.targetPct}% ` +
-      `orphan_grace=${CFG.orphanGraceMs / 1000}s evict_idle=${CFG.evictIdleMs / 1000}s ` +
-      `max_per_server=${CFG.maxPerServer} kill_grace=${CFG.killGraceMs / 1000}s ` +
-      `dry_run=${CFG.dryRun} limit=${limit.n ?? 'none'} (${limit.src})`,
+    `orphan_grace=${CFG.orphanGraceMs / 1000}s evict_idle=${CFG.evictIdleMs / 1000}s ` +
+    `max_per_server=${CFG.maxPerServer} kill_grace=${CFG.killGraceMs / 1000}s ` +
+    `dry_run=${CFG.dryRun} limit=${limit.n ?? 'none'} (${limit.src})`,
   );
-  for (;;) {
+  for (; ;) {
     try {
       await tick();
     } catch (e) {
@@ -500,4 +482,4 @@ async function main() {
   }
 }
 
-main();
+if (typeof module !== 'undefined' && require.main === module) main();
