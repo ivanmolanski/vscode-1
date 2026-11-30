@@ -67,29 +67,79 @@ function classify(cmd) {
   return null;
 }
 
-// A shell wrapper (bash -c "...") can carry an MCP package name in its
-// arguments without being an MCP server. Its MCP child is still a root because
-// the child's parent is not in the same class, so skipping the shell loses nothing.
-function isShellCmd(cmd) {
-  // `/proc/<pid>/cmdline` uses NUL separators; splitting on whitespace changes
-  // semantics when an argv element contains spaces. Prefer splitting on NUL first
-  // (kernel argv boundaries), and only fall back to whitespace splitting if there
-  // are no NULs (e.g. non-/proc sources).
-  // Only treat shells as "wrappers" when invoked with `-c`-style flags.
-  const s = String(cmd);
-  const argv = (s.indexOf('\0') !== -1)
-    ? s.split('\0').filter(Boolean)
-    : s.trim().split(/\s+/).filter(Boolean);
+// Shells whose command line can carry an MCP package name (e.g. in a `-c`
+// payload or a script path) without the process actually being an MCP server.
+const SHELLS = new Set(['bash', 'sh', 'dash', 'zsh', 'ash', 'ksh', 'mksh', 'yash', 'posh', 'sash']);
 
-  const argv0 = argv[0] || '';
-  const argv1 = argv[1] || '';
+// Split a raw `/proc/<pid>/cmdline` (NUL-separated, trailing NUL) into argv.
+// Empty argv elements (consecutive NULs) are preserved; only the final empty
+// element produced by the terminating NUL is dropped. Falls back to whitespace
+// splitting for non-/proc sources that contain no NULs.
+function parseArgs(raw) {
+  const s = String(raw);
+  if (s === '') return [];
+  if (s.indexOf('\0') !== -1) {
+    const parts = s.split('\0');
+    if (parts[parts.length - 1] === '') parts.pop();
+    return parts;
+  }
+  const t = s.trim();
+  return t === '' ? [] : t.split(/\s+/);
+}
 
-  // Login shells commonly prefix argv0 with `-` (e.g. `-bash`).
-  const isShell = /(^|\/)-?(bash|sh|dash|zsh|ash)$/.test(argv0);
-  if (!isShell) return false;
+// Basename of an argv0 token, with any leading `-` stripped (login shells use
+// e.g. `-bash`) so `/usr/bin/bash`, `bash`, and `-bash` all resolve to `bash`.
+function shellBase(tok) {
+  if (!tok) return '';
+  const i = tok.lastIndexOf('/');
+  return (i === -1 ? tok : tok.slice(i + 1)).replace(/^-+/, '');
+}
 
-  // Wrapper-style shell invocations: `bash -c ...`, `bash -lc ...`, `bash -ic ...`
-  return /^-([lic]*c|c)$/.test(argv1);
+// True when the shell was invoked in command-string mode: a `-c` flag appears
+// among the option arguments, whether standalone (`-c`), combined (`-ec`,
+// `-lc`), or after an arg-taking option (`-o pipefail -c`, `-O opt -c`). Stops
+// at the first non-option token (the command name) or at `--`.
+function hasCommandFlag(argv, start) {
+  for (let j = start; j < argv.length; j++) {
+    const t = argv[j];
+    if (t === '--') return false;
+    if (t.length < 2 || t[0] !== '-') return false;
+    if (t[1] === '-') {
+      // Long option; only `--rcfile` takes a separate argument we must skip.
+      const name = t.slice(2).split('=')[0];
+      if (name === 'rcfile' && !t.includes('=')) j++;
+      continue;
+    }
+    if (t.slice(1).includes('c')) return true; // -c, or combined e.g. -ec/-lc
+    if (t === '-o' || t === '-O') j++; // option-name value is the next token
+  }
+  return false;
+}
+
+// A shell wrapper is a shell invoked in command-string mode (`bash -c "..."`,
+// `sh -lc ...`, `env VAR=x bash -c ...`). Such a process can carry an MCP
+// package name in its arguments without being an MCP server, so it is excluded
+// from classification. Its MCP child is still a root, because the child's
+// nearest non-shell ancestor is not in the same class, so skipping the wrapper
+// loses nothing. Shell invocations without a `-c`-style flag (e.g.
+// `bash script.sh`, interactive shells) are NOT wrappers and stay classifiable.
+function isShellWrapper(raw) {
+  const argv = parseArgs(raw);
+  if (argv.length < 2) return false;
+  let si = -1;
+  if (SHELLS.has(shellBase(argv[0]))) {
+    si = 0;
+  } else if (shellBase(argv[0]) === 'env') {
+    for (let i = 1; i < argv.length; i++) {
+      const b = shellBase(argv[i]);
+      if (SHELLS.has(b)) { si = i; break; }
+      if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(argv[i])) continue; // VAR=val
+      if (argv[i].startsWith('-')) continue; // env's own flags (e.g. -i, -S)
+      break;
+    }
+  }
+  if (si < 0) return false;
+  return hasCommandFlag(argv, si + 1);
 }
 
 function readText(p) {
@@ -143,7 +193,16 @@ function readProcs() {
     } catch (e) {
       // exited while scanning
     }
-    const cmd = state === 'Z' ? '' : (readText(`/proc/${pid}/cmdline`) || '').replace(/\0/g, ' ').trim();
+    const rawCmd = state === 'Z' ? '' : (readText(`/proc/${pid}/cmdline`) || '');
+    const cmd = state === 'Z' ? '' : rawCmd.replace(/\0/g, ' ').trim();
+    // Classify first; only run the (more expensive) shell-wrapper check on the
+    // processes that would otherwise match an MCP class, so the common case does
+    // not pay for it.
+    let cls = null;
+    if (state !== 'Z') {
+      const c = classify(cmd);
+      if (c !== null && !isShellWrapper(rawCmd)) cls = c;
+    }
     procs.set(pid, {
       pid,
       state,
@@ -151,8 +210,9 @@ function readProcs() {
       ticks: Number(f[11]) + Number(f[12]),
       start: f[19],
       tasks,
+      cmdline: rawCmd,
       cmd,
-      cls: state === 'Z' || isShellCmd(cmd) ? null : classify(cmd),
+      cls,
       active: 0,
       orphanSince: null,
     });
@@ -227,14 +287,20 @@ function protectedSet(snap) {
   return set;
 }
 
-// Roots: MCP processes whose parent is not in the same class. Each root stands
-// for one server instance, and its subtree is the instance.
+// Roots: MCP processes whose nearest non-shell ancestor is not in the same
+// class. Each root stands for one server instance, and its subtree is the
+// instance. Same-class ancestors reachable through shell wrappers (e.g. a
+// classified launcher that spawns its server via `sh -c`) are collapsed, so a
+// single instance is not counted twice.
 function roots(snap) {
   const out = [];
   for (const p of snap.procs.values()) {
     if (!p.cls) continue;
-    const parent = snap.procs.get(p.ppid);
-    if (parent && parent.cls === p.cls) continue;
+    let cur = snap.procs.get(p.ppid);
+    while (cur && cur.cls === null && isShellWrapper(cur.cmdline)) {
+      cur = snap.procs.get(cur.ppid); // transparent shell wrapper; keep looking
+    }
+    if (cur && cur.cls === p.cls) continue;
     out.push(p);
   }
   return out;
@@ -261,7 +327,10 @@ function alwaysPlan(snap, now) {
     const withLast = list
       .map((r) => ({ root: r, last: lastActive(snap, r) }))
       .sort((a, b) => b.last - a.last);
-    for (const entry of withLast.slice(CFG.maxPerServer)) {
+    // Index loop from maxPerServer avoids a per-tick slice() allocation for any
+    // over-limit class.
+    for (let i = CFG.maxPerServer; i < withLast.length; i++) {
+      const entry = withLast[i];
       if (now - entry.last >= CFG.evictIdleMs) {
         out.push({ root: entry.root, why: `duplicate ${cls} beyond ${CFG.maxPerServer}` });
       }
@@ -287,19 +356,33 @@ function readCurrent(snap) {
   return { n: snap.total, src: 'counted' };
 }
 
-// Returns { n: null } when no finite limit is visible (cgroup pids.max and
-// RLIMIT_NPROC both unlimited). The pressure rule is then off; orphan and
-// duplicate reaping still run. PID_LIMIT sets an explicit limit.
+// Returns { n, src }. When a finite, positive limit is visible, n is that
+// number and src its source (PID_LIMIT, the cgroup pids.max path, or
+// RLIMIT_NPROC). When no usable limit is visible, n is null and src is a
+// descriptive reason (e.g. "pids.max=max, RLIMIT_NPROC=unlimited"). The
+// pressure rule is off when n is null; orphan and duplicate reaping still run.
+// PID_LIMIT sets an explicit limit.
 function readLimit() {
   if (CFG.limitOverride > 0) return { n: CFG.limitOverride, src: 'PID_LIMIT' };
+  const notes = [];
+  let sawCgroup = false;
   for (const f of ['/sys/fs/cgroup/pids.max', '/sys/fs/cgroup/pids/pids.max']) {
-    const v = (readText(f) || '').trim();
+    const raw = readText(f);
+    if (raw === null) continue; // this cgroup layout is not present
+    sawCgroup = true;
+    const v = raw.trim();
     if (/^\d+$/.test(v) && Number(v) > 0) return { n: Number(v), src: f };
+    notes.push(`pids.max=${v || 'empty'}`);
+    break; // the first present pids.max is authoritative for this layout
   }
   const limits = readText('/proc/self/limits') || '';
   const m = limits.match(/^Max processes\s+(\S+)/m);
-  if (m && /^\d+$/.test(m[1])) return { n: Number(m[1]), src: 'RLIMIT_NPROC' };
-  return { n: null, src: 'none' };
+  if (m) {
+    if (/^\d+$/.test(m[1]) && Number(m[1]) > 0) return { n: Number(m[1]), src: 'RLIMIT_NPROC' };
+    notes.push(`RLIMIT_NPROC=${m[1]}`);
+  }
+  if (!sawCgroup && !m) notes.push('no pids cgroup and no RLIMIT_NPROC');
+  return { n: null, src: notes.length ? notes.join(', ') : 'no finite limit visible' };
 }
 
 function alive(p) {
@@ -344,19 +427,21 @@ let stuck = false;
 let noLimitLogged = false;
 
 async function tick() {
-  let snap = scan();
   const now = Date.now();
   const limit = readLimit();
+  let snap = scan();
 
   for (const item of alwaysPlan(snap, now)) {
     await reap(snap, item.root, item.why);
   }
-  snap = scan();
 
-  if (limit.n === null) {
+  // No usable limit (null, or a non-positive value such as a cgroup reporting
+  // 0): pressure mode is off. Checked before the second scan so the no-limit
+  // path skips an extra /proc walk on every tick.
+  if (limit.n == null || limit.n <= 0) {
     if (!noLimitLogged) {
       noLimitLogged = true;
-      log(`pressure rule off: no finite pids limit is visible (source: ${limit.src}; may be unavailable or unlimited); set PID_LIMIT to enable it`);
+      log(`pressure rule off: no finite pids limit visible (${limit.src}); set PID_LIMIT to enable it`);
     }
     // Pressure rule is disabled, so ensure prior pressure state does not remain latched.
     inPressure = false;
@@ -364,9 +449,10 @@ async function tick() {
     return;
   }
 
-  // A finite limit is visible again; allow "pressure rule off" log to re-emit on future transitions.
+  // A usable limit is visible again; allow the "pressure rule off" log to re-emit on future transitions.
   noLimitLogged = false;
 
+  snap = scan();
   let cur = readCurrent(snap);
   let pct = (cur.n / limit.n) * 100;
   if (pct < CFG.highPct) {
