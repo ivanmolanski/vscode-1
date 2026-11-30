@@ -1,8 +1,8 @@
 # code-server (VS Code in the browser) on Railway
 # Base: linuxserver/code-servers — web GUI on port 8443, state persisted in /config
-# Pinned to 4.140.0 (VS Code 1.140) — a floating :latest would freeze at build
+# Pinned to 4.146.0 (VS Code 1.146) — a floating :latest would freeze at build
 # time and silently drift; pin so deploys are reproducible and upgrades are deliberate.
-FROM lscr.io/linuxserver/code-server:4.140.0
+FROM lscr.io/linuxserver/code-server:4.146.0
 
 # The OSS distribution omits Microsoft's optional signing and regex-language
 # modules, although the browser bundle still references them. Use the existing

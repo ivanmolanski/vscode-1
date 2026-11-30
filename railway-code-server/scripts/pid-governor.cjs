@@ -158,7 +158,8 @@ function readProcs() {
     } catch (e) {
       // exited while scanning
     }
-    const argv = state === 'Z' ? [] : toArgv(readText(`/proc/${pid}/cmdline`) || '');
+    const rawCmd = state === 'Z' ? '' : (readText(`/proc/${pid}/cmdline`) || '');
+    const argv = state === 'Z' ? [] : toArgv(rawCmd);
     const cmd = argv.join(' ').trim();
     const shell = state !== 'Z' && isShellCmd(argv);
     const cls = state === 'Z' || shell ? null : classify(cmd);
@@ -169,6 +170,7 @@ function readProcs() {
       ticks: Number(f[11]) + Number(f[12]),
       start: f[19],
       tasks,
+      cmdline: rawCmd,
       cmd,
       cls,
       shell,
@@ -306,6 +308,8 @@ function alwaysPlan(snap, now) {
     const withLast = list
       .map((r) => ({ root: r, last: lastActive(snap, r) }))
       .sort((a, b) => b.last - a.last);
+    // Index loop from maxPerServer avoids a per-tick slice() allocation for any
+    // over-limit class.
     for (let i = CFG.maxPerServer; i < withLast.length; i++) {
       const entry = withLast[i];
       if (now - entry.last >= CFG.evictIdleMs) {
@@ -333,20 +337,33 @@ function readCurrent(snap) {
   return { n: snap.total, src: 'counted' };
 }
 
-// Returns { n, src }. n is null (src describes why) when no usable finite limit
-// is visible: cgroup pids.max and RLIMIT_NPROC missing, unreadable or unlimited,
-// or reporting 0. The pressure rule is then off; orphan and duplicate reaping
-// still run. PID_LIMIT sets an explicit limit.
+// Returns { n, src }. When a finite, positive limit is visible, n is that
+// number and src its source (PID_LIMIT, the cgroup pids.max path, or
+// RLIMIT_NPROC). When no usable limit is visible, n is null and src is a
+// descriptive reason (e.g. "pids.max=max, RLIMIT_NPROC=unlimited"). The
+// pressure rule is off when n is null; orphan and duplicate reaping still run.
+// PID_LIMIT sets an explicit limit.
 function readLimit() {
   if (CFG.limitOverride > 0) return { n: CFG.limitOverride, src: 'PID_LIMIT' };
+  const notes = [];
+  let sawCgroup = false;
   for (const f of ['/sys/fs/cgroup/pids.max', '/sys/fs/cgroup/pids/pids.max']) {
-    const v = (readText(f) || '').trim();
+    const raw = readText(f);
+    if (raw === null) continue; // this cgroup layout is not present
+    sawCgroup = true;
+    const v = raw.trim();
     if (/^\d+$/.test(v) && Number(v) > 0) return { n: Number(v), src: f };
+    notes.push(`pids.max=${v || 'empty'}`);
+    break; // the first present pids.max is authoritative for this layout
   }
   const limits = readText('/proc/self/limits') || '';
   const m = limits.match(/^Max processes\s+(\S+)/m);
-  if (m && /^\d+$/.test(m[1]) && Number(m[1]) > 0) return { n: Number(m[1]), src: 'RLIMIT_NPROC' };
-  return { n: null, src: 'no finite pids.max or RLIMIT_NPROC visible: unavailable or unlimited' };
+  if (m) {
+    if (/^\d+$/.test(m[1]) && Number(m[1]) > 0) return { n: Number(m[1]), src: 'RLIMIT_NPROC' };
+    notes.push(`RLIMIT_NPROC=${m[1]}`);
+  }
+  if (!sawCgroup && !m) notes.push('no pids cgroup and no RLIMIT_NPROC');
+  return { n: null, src: notes.length ? notes.join(', ') : 'no finite limit visible' };
 }
 
 function alive(p) {
@@ -391,18 +408,21 @@ let stuck = false;
 let noLimitLogged = false;
 
 async function tick() {
-  let snap = scan();
   const now = Date.now();
   const limit = readLimit();
+  let snap = scan();
 
   for (const item of alwaysPlan(snap, now)) {
     await reap(snap, item.root, item.why);
   }
 
-  if (limit.n === null) {
+  // No usable limit (null, or a non-positive value such as a cgroup reporting
+  // 0): pressure mode is off. Checked before the second scan so the no-limit
+  // path skips an extra /proc walk on every tick.
+  if (limit.n == null || limit.n <= 0) {
     if (!noLimitLogged) {
       noLimitLogged = true;
-      log(`pressure rule off: ${limit.src}; set PID_LIMIT to enable it`);
+      log(`pressure rule off: no finite pids limit visible (${limit.src}); set PID_LIMIT to enable it`);
     }
     // Pressure rule is disabled, so ensure prior pressure state does not remain latched.
     inPressure = false;
@@ -411,7 +431,7 @@ async function tick() {
   }
   snap = scan();
 
-  // A finite limit is visible again; allow "pressure rule off" log to re-emit on future transitions.
+  // A usable limit is visible again; allow the "pressure rule off" log to re-emit on future transitions.
   noLimitLogged = false;
 
   let cur = readCurrent(snap);
@@ -447,11 +467,11 @@ async function main() {
   const limit = readLimit();
   log(
     `start interval=${CFG.intervalMs / 1000}s high=${CFG.highPct}% target=${CFG.targetPct}% ` +
-      `orphan_grace=${CFG.orphanGraceMs / 1000}s evict_idle=${CFG.evictIdleMs / 1000}s ` +
-      `max_per_server=${CFG.maxPerServer} kill_grace=${CFG.killGraceMs / 1000}s ` +
-      `dry_run=${CFG.dryRun} limit=${limit.n ?? 'none'} (${limit.src})`,
+    `orphan_grace=${CFG.orphanGraceMs / 1000}s evict_idle=${CFG.evictIdleMs / 1000}s ` +
+    `max_per_server=${CFG.maxPerServer} kill_grace=${CFG.killGraceMs / 1000}s ` +
+    `dry_run=${CFG.dryRun} limit=${limit.n ?? 'none'} (${limit.src})`,
   );
-  for (;;) {
+  for (; ;) {
     try {
       await tick();
     } catch (e) {
