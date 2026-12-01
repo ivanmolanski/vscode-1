@@ -258,45 +258,20 @@ COPY scripts/skills-seed/ /usr/local/lib/config/skills-seed/
 RUN chmod -R a+rX /usr/local/lib/config
 
 # ---------------------------------------------------------------------------
-# AirVPN tunnel — SSH dynamic SOCKS proxy through Oracle VPS (port 443).
-# The VCN security list + instance iptables now allow inbound TCP 443 (v4+v6),
-# and sshd listens on 22+443 via ssh.socket.d override, so we open an
-# ssh -D tunnel from inside the container to the VPS where Dante routes
-# traffic through AirVPN. ALL_PROXY points to localhost:1080 (the tunnel).
-# Privoxy 4.2.0 provides an HTTP proxy on :8118 that forwards to the SOCKS5
-# tunnel, for applications (like Node.js/Copilot) that don't honor socks5h://.
+# SSH tooling — autossh remains for the HyperAI reverse-tunnel, while
+# VPS_SSH_KEY is supplied at runtime only for the remote Docker host.
+# Container traffic does not use an AirVPN SOCKS or Privoxy route.
 # ---------------------------------------------------------------------------
 RUN apt-get update && \
 	DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
 	autossh \
-	autoconf \
-	libpcre2-dev \
-	libssl-dev \
-	zlib1g-dev \
-	build-essential \
 	&& apt-get clean \
 	&& rm -rf /var/lib/apt/lists/*
 
-# Build privoxy 4.2.0 from source (Ubuntu only ships 3.x)
-# With --sysconfdir=/etc, make install puts templates in /etc/templates and
-# config files in /etc; the entrypoint points templdir there so error pages
-# render even though the running config lives in /etc/privoxy.
-RUN cd /tmp && \
-	wget -q http://deb.debian.org/debian/pool/main/p/privoxy/privoxy_4.2.0.orig.tar.gz && \
-	tar xzf privoxy_4.2.0.orig.tar.gz && \
-	cd privoxy-4.2.0-stable && \
-	autoheader && autoconf && \
-	./configure --prefix=/usr --sysconfdir=/etc --localstatedir=/var && \
-	make -j$(nproc) && \
-	make install && \
-	test -f /etc/templates/forwarding-failed && \
-	rm -rf /tmp/privoxy-4.2.0-stable /tmp/privoxy_4.2.0.orig.tar.gz
-
-# Tunnel SSH key is provided at runtime via VPS_SSH_KEY env var
-# (written to /tmp/tunnel_key by the entrypoint — never baked into the image)
+# VPS_SSH_KEY is supplied at runtime only for remote Docker SSH.
 RUN mkdir -p /root/.ssh && chmod 700 /root/.ssh
-# Out-of-band verified host key — never use ssh-keyscan at runtime
-RUN printf '140.238.139.20 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIB1FePPG7b/9e89XTFwtm9RxRiufeGCBKybqEzeo0+cC\n140.238.139.20 ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABgQD0a/NfRiZgfQy6GLA6knSezltiZ8sFPMqRGtwNaGqJwgCKwlnaHzQsWLD1iLJftaQNTpg+44otgPWFqIfpx6pQMen67pJte+XDIFcru/5cD8RWUdh9VEhIgfTu/KWR8yjaHg+bnOSzn/vrbfFrG0avyMyyWiEWb6FkIgEfFluxiuZx3KoRWQXWnttsBPXPrbYTZ0ZgAfqHZ/L6pzya63o0jZHSQJ4OlI9SirCMDeH5qsGiLX0LarIy5AUpoG22oaINhZlMobvqg+JzXlWfr69BG/gV8nCQcRYojgKdLOY7vlo1C21aW79TM7xydYIHnidr2uWjwv2MYcc9hR6TX2G7z5ICS5D3JmdNh6TKnd/4kWHYEPDBR5OI38GN0/c3BMDas48oXVrEgSkoAplgd07yuD1xYi3s4BIvQN+ZMFlrJo8EdB800s8DOx/rjcoP0xlY12Luwem0ZTDCFLUuRmjrYbAYodSDm1g9ilgmE/CfD2SuHHhllCJfNEYe7akIDkU=\n' >> /root/.ssh/known_hosts
+# Out-of-band verified host key for the remote Docker host — never ssh-keyscan.
+RUN printf '132.145.108.162 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIJSsWiBzkqipz+KYKBuwvhEJFLf0TvnaN0kYa2j+srry\n' >> /root/.ssh/known_hosts
 
 # ---------------------------------------------------------------------------
 # Fail-fast: verify every toolchain and tunnel tool is runnable. Catches a
@@ -313,7 +288,6 @@ RUN set -eux; \
 	autossh -V; \
 	tini --version; \
 	ssh-keygen -l -f /root/.ssh/known_hosts >/dev/null; \
-	/usr/sbin/privoxy --version; \
 	echo "All toolchains OK"
 
 # 8443 is the canonical code-server port. 8080 is also exposed because Railway

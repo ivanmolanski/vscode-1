@@ -60,54 +60,56 @@ instead of surfacing later inside the running container.
 6. **Domain** — add `code-server.up.railway.app` or a custom domain → generates
    an HTTPS URL for the GUI.
 
-## VPN exit-node egress (AirVPN via Oracle VPS)
+## Direct outbound egress
 
-The `code-server` service egresses through an **autossh SOCKS5 tunnel to an
-Oracle VPS** that runs Eddie (AirVPN) full-tunnel. There is **no Tailscale** in
-this design. The tunnel is established inside the container by
-`docker-entrypoint.sh`:
+The `code-server` container uses direct outbound networking. It does not create
+an in-container SOCKS5 tunnel, HTTP→SOCKS bridge, or Privoxy listener.
 
 ```
-Browser ──> code-server (Railway, $PORT / 8443)
-                │
-                ├─ direct egress ──────────────> Railway egress IP (NOT stable)
-                │
-                └─ privoxy :8118 (HTTP→SOCKS bridge)
-                        │
-                        └─ autossh SOCKS5 :1080 ──SSH:443──> Oracle VPS (Eddie/AirVPN)
-                                                                │
-                                                                └─ egress ──> AirVPN IP
+Browser ──> Railway HTTPS ──> code-server
+                                  │
+                                  ├─ direct HTTPS/TCP egress ──> public services
+                                  ├─ remote Docker SSH ──> 132.145.108.162:443
+                                  └─ HyperAI SSH forward ──> HyperAI/Headroom
 ```
 
-### How it's wired (all inside the container — no sibling service)
+The Oracle/VPS SSH key has one retained purpose: `VPS_SSH_KEY` seeds the
+`/root/.ssh/id_ed25519` and remote-Docker SSH configuration used by
+`DOCKER_HOST=ssh://ubuntu@132.145.108.162:443`. It does not start autossh `-D`,
+`ALL_PROXY`, `HTTP_PROXY`, or `HTTPS_PROXY` after this change.
 
-- `docker-entrypoint.sh` writes `VPS_SSH_KEY` to `/root/.ssh/id_ed25519` and
-  starts `autossh -M 0 -N -D 1080` to the VPS on **port 443** (Railway blocks
-  outbound 22). Host keys are **pinned** in `known_hosts` (fetched out-of-band,
-  not via `ssh-keyscan`) with `StrictHostKeyChecking=yes`.
-- The tunnel gate polls the SOCKS listener via `api.ipify.org` (max ~12s) and
-  only then starts privoxy on `:8118` as an HTTP→SOCKS5 bridge (Node.js/Copilot
-  `fetch` needs an HTTP proxy; curl/git honor SOCKS5 directly).
-- Proxy env is set **locally** in the container (no Railway reference
-  variables needed):
-  - `ALL_PROXY=socks5h://127.0.0.1:1080`
-  - `HTTP(S)_PROXY=http://127.0.0.1:8118`
-  - `NO_PROXY` preserves inherited exclusions and appends
-    `localhost,127.0.0.1,::1,.railway.internal,10.0.0.0/8,.svc,.cluster.local,.internal`
-- `REQUIRE_TUNNEL=1` is a kill switch: if the tunnel fails to establish,
-  code-server refuses to start rather than running unprotected.
+The live Railway variables `ROUTE_ALL_THROUGH_VPS` and `REQUIRE_TUNNEL` are no
+longer consumed by the entrypoint and may be removed. `VPS_SSH_KEY` is separate
+and should remain for remote-Docker SSH.
 
 ### Variables
 
 | Variable | Purpose |
 |---|---|
-| `VPS_SSH_KEY` | Private key for the Oracle VPS tunnel (required for the tunnel) |
-| `REQUIRE_TUNNEL` | `1` = refuse to start code-server if the tunnel is down (default `0`) |
+| `VPS_SSH_KEY` | Private key for remote-Docker SSH to `132.145.108.162:443` |
+| `DOCKER_HOST` | Default remote-Docker endpoint (normally `ssh://ubuntu@132.145.108.162:443`) |
 | `PASSWORD` / `HASHED_PASSWORD` | Web GUI login |
 | `SUDO_PASSWORD` | sudo in the integrated terminal |
 | `DEFAULT_WORKSPACE` | `/config/workspace` |
 | `TZ` | `Etc/UTC` |
 | `EXTENSIONS_GALLERY` | JSON pointing code-server at the **standard Microsoft marketplace** so extensions install as native, auto-updating builds. The entrypoint patches the served `product.json` with this value. Set it to: `{"serviceUrl":"https://marketplace.visualstudio.com/_apis/public/gallery","itemUrl":"https://marketplace.visualstudio.com/items","publisherUrl":"https://marketplace.visualstudio.com/publishers","resourceUrlTemplate":"https://{publisher}.vscode-unpkg.net/{publisher}/{name}/{version}/{path}"}` |
+
+### Verify direct egress
+
+Proxy variables are explicitly unset at container start. A normal public-IP
+check from the Railway shell should show direct Railway egress, not an AirVPN
+exit:
+
+```bash
+railway ssh --service code-server \
+  "env -u ALL_PROXY -u HTTP_PROXY -u HTTPS_PROXY -u NO_PROXY curl -fsS --max-time 25 https://api.ipify.org"
+```
+
+The external HyperLLM endpoint can be checked directly without a local proxy:
+
+```bash
+curl --noproxy '*' -fsS --max-time 15 http://140.238.139.20:18080/health
+```
 
 ### Extensions & the standard marketplace
 
@@ -124,22 +126,6 @@ The entrypoint:
 Installs run as user `abc` (the runtime user) — installing as root leaves
 root-owned dirs code-server can't register, which makes extensions vanish from
 the UI.
-
-### Verify egress exits through AirVPN
-
-These proxy vars only take effect for clients that honor them (curl, wget, Go,
-Node/`fetch` where supported); they are not a service-wide egress guarantee.
-Clear `NO_PROXY`/`no_proxy` so the request cannot bypass the configured proxy,
-and use HTTPS to exercise the CONNECT path. `railway ssh` runs in the same
-project/environment as the linked service:
-
-```bash
-railway ssh --service code-server \
-  "NO_PROXY= no_proxy= curl -fsS --max-time 25 https://api.ipify.org"
-```
-
-A healthy tunnel returns the AirVPN public IP (e.g. `213.152.162.5`), not
-Railway's egress IP.
 
 ## HyperAI LLM Integration (Headroom on Main RTX 5090 Box)
 

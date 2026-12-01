@@ -40,9 +40,9 @@ VENV="/config/.venv-headroom"
 PKG="headroom-ai[proxy]"
 PYPI_JSON="https://pypi.org/pypi/headroom-ai/json"
 
-# Latest published version, or empty when the index is unreachable. Launched
-# through the AirVPN SOCKS tunnel (ALL_PROXY=socks5h://127.0.0.1:1080), which
-# curl honors; any failure is non-fatal and simply leaves the current install.
+# Latest published version, or empty when the index is unreachable. Uses the
+# container's normal direct network path; any failure is non-fatal and simply
+# leaves the current install.
 latest_version() {
   curl -fsSL --max-time 20 "$PYPI_JSON" 2>/dev/null \
     | python3 -c 'import json,sys; print(json.load(sys.stdin)["info"]["version"])' 2>/dev/null
@@ -80,13 +80,6 @@ elif [ -n "$latest" ] && [ "$installed" != "$latest" ]; then
 else
   echo "headroom-ai $installed is current${latest:+ (latest $latest)}"
 fi
-# Guarantee SOCKS support (idempotent; a persisted volume venv may predate it
-# or a fresh venv may not have pulled it transitively).
-if ! "$VENV/bin/python" -c "import socksio" >/dev/null 2>&1; then
-  echo "socksio missing -> installing (headroom httpx needs it for SOCKS egress)"
-  "$VENV/bin/pip" install --quiet socksio || echo "WARNING: socksio install failed (proxy will crash-loop on SOCKS egress)"
-fi
-
 # 3. Start the self-heal watchdog (idempotent; launches proxy if down).
 bash "$CFG/headroom-watchdog.sh" start || echo "WARNING: headroom watchdog start failed"
 
