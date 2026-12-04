@@ -69,13 +69,13 @@ an in-container SOCKS5 tunnel, HTTP→SOCKS bridge, or Privoxy listener.
 Browser ──> Railway HTTPS ──> code-server
                                   │
                                   ├─ direct HTTPS/TCP egress ──> public services
-                                  ├─ remote Docker SSH ──> 132.145.108.162:443
+                                  ├─ remote Docker SSH ──> 132.145.96.155:443
                                   └─ HyperAI SSH forward ──> HyperAI/Headroom
 ```
 
 The Oracle/VPS SSH key has one retained purpose: `VPS_SSH_KEY` seeds the
 `/root/.ssh/id_ed25519` and remote-Docker SSH configuration used by
-`DOCKER_HOST=ssh://ubuntu@132.145.108.162:443`. It does not start autossh `-D`,
+`DOCKER_HOST=ssh://ubuntu@132.145.96.155:443`. It does not start autossh `-D`,
 `ALL_PROXY`, `HTTP_PROXY`, or `HTTPS_PROXY` after this change.
 
 The live Railway variables `ROUTE_ALL_THROUGH_VPS` and `REQUIRE_TUNNEL` are no
@@ -86,8 +86,8 @@ and should remain for remote-Docker SSH.
 
 | Variable | Purpose |
 |---|---|
-| `VPS_SSH_KEY` | Private key for remote-Docker SSH to `132.145.108.162:443` |
-| `DOCKER_HOST` | Default remote-Docker endpoint (normally `ssh://ubuntu@132.145.108.162:443`) |
+| `VPS_SSH_KEY` | Private key for remote-Docker SSH to `132.145.96.155:443` |
+| `DOCKER_HOST` | Default remote-Docker endpoint (normally `ssh://ubuntu@132.145.96.155:443`) |
 | `PASSWORD` / `HASHED_PASSWORD` | Web GUI login |
 | `SUDO_PASSWORD` | sudo in the integrated terminal |
 | `DEFAULT_WORKSPACE` | `/config/workspace` |

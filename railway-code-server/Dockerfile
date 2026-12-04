@@ -271,7 +271,7 @@ RUN apt-get update && \
 # VPS_SSH_KEY is supplied at runtime only for remote Docker SSH.
 RUN mkdir -p /root/.ssh && chmod 700 /root/.ssh
 # Out-of-band verified host key for the remote Docker host — never ssh-keyscan.
-RUN printf '132.145.108.162 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIJSsWiBzkqipz+KYKBuwvhEJFLf0TvnaN0kYa2j+srry\n' >> /root/.ssh/known_hosts
+RUN printf '132.145.96.155 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAICsUXkp+BCsexZQ4CFEYp5jXL4WLiaXbpMY9+bLvqsNB\n' >> /root/.ssh/known_hosts
 
 # ---------------------------------------------------------------------------
 # Fail-fast: verify every toolchain and tunnel tool is runnable. Catches a

@@ -225,8 +225,8 @@ if [ -n "${VPS_SSH_KEY:-}" ]; then
 	chown -R abc:abc /home/abc/.ssh /config/.ssh 2>/dev/null || true
 
 	cat << 'SSHEOF' > /root/.ssh/config
-Host 132.145.108.162 docker-host
-    HostName 132.145.108.162
+Host 132.145.96.155 docker-host
+    HostName 132.145.96.155
     Port 443
     User ubuntu
     IdentityFile /root/.ssh/id_ed25519
@@ -238,7 +238,7 @@ SSHEOF
 	# If a host is rebuilt and its key changes, connections fail closed.
 	cat << 'KHEOF' >> /root/.ssh/known_hosts
 
-132.145.108.162 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIJSsWiBzkqipz+KYKBuwvhEJFLf0TvnaN0kYa2j+srry
+132.145.96.155 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAICsUXkp+BCsexZQ4CFEYp5jXL4WLiaXbpMY9+bLvqsNB
 KHEOF
 	chmod 600 /root/.ssh/config /root/.ssh/known_hosts
 	cp /root/.ssh/config /config/.ssh/config 2>/dev/null || true
@@ -247,7 +247,7 @@ KHEOF
 	cp /root/.ssh/known_hosts /home/abc/.ssh/known_hosts 2>/dev/null || true
 
 	# Ensure default DOCKER_HOST is exported for terminal sessions
-	export DOCKER_HOST="${DOCKER_HOST:-ssh://ubuntu@132.145.108.162:443}"
+	export DOCKER_HOST="${DOCKER_HOST:-ssh://ubuntu@132.145.96.155:443}"
 fi
 
 # ---------------------------------------------------------------------------
